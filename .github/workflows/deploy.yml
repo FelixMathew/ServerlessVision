@@ -1,0 +1,102 @@
+name: Deploy ServerlessVision (OIDC)
+
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: Target deployment environment
+        required: true
+        type: choice
+        default: dev
+        options:
+          - dev
+          - staging
+          - prod
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-${{ inputs.environment }}
+  cancel-in-progress: false
+
+jobs:
+  pre-deploy-checks:
+    name: Verify Lint, Unit Tests & SAM Template
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: |
+            requirements-dev.txt
+            src/requirements.txt
+
+      - name: Install test and security dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements-dev.txt
+
+      - name: Run Ruff, Bandit, cfn-lint, and pytest
+        run: |
+          ruff check src tests
+          bandit -r src -c pyproject.toml
+          cfn-lint template.yaml
+          pytest -m unit --cov=src --cov-fail-under=85
+
+      - name: Set up AWS SAM CLI
+        uses: aws-sam/setup-sam@v2
+        with:
+          use-installer: true
+
+      - name: Validate SAM template
+        run: sam validate --template-file template.yaml --lint
+
+  deploy:
+    name: Deploy to AWS (${{ inputs.environment }})
+    needs: pre-deploy-checks
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.environment }}
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Set up AWS SAM CLI
+        uses: aws-sam/setup-sam@v2
+        with:
+          use-installer: true
+
+      - name: Configure AWS credentials via GitHub OIDC
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION || 'us-east-1' }}
+          role-session-name: serverlessvision-${{ inputs.environment }}-${{ github.run_id }}
+
+      - name: Build SAM deployment artifacts
+        run: sam build --template-file template.yaml
+
+      - name: Deploy SAM stack (non-destructive)
+        run: |
+          sam deploy \
+            --config-file samconfig.toml \
+            --config-env "${{ inputs.environment }}" \
+            --no-confirm-changeset \
+            --no-fail-on-empty-changeset \
+            --parameter-overrides \
+              "Environment=${{ inputs.environment }}" \
+              "AllowedOrigin=${{ vars.ALLOWED_ORIGIN || 'https://app.serverlessvision.example.com' }}" \
+              "NotificationEmail=${{ vars.NOTIFICATION_EMAIL || '' }}"

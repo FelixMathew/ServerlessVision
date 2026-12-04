@@ -1,0 +1,744 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  ServerlessVision - Event-driven AWS serverless media-processing pipeline
+  with Cognito JWT API Gateway, S3 presigned uploads, SQS + DLQ retries,
+  Pillow Lambda processing, DynamoDB tracking, SNS notifications, and CloudWatch alarms.
+
+Parameters:
+  Environment:
+    Type: String
+    Default: dev
+    AllowedValues:
+      - dev
+      - staging
+      - prod
+    Description: Deployment environment identifier.
+
+  AllowedOrigin:
+    Type: String
+    Default: https://app.serverlessvision.example.com
+    Description: Single allowed CORS origin for browser clients (never wildcard in production).
+
+  MaxFileSizeBytes:
+    Type: Number
+    Default: 10485760
+    MinValue: 1024
+    MaxValue: 52428800
+    Description: Maximum allowed upload size in bytes (default 10 MiB).
+
+  MaxImagePixels:
+    Type: Number
+    Default: 25000000
+    MinValue: 10000
+    MaxValue: 100000000
+    Description: Maximum decoded image pixel count to block decompression bombs (default 25 MP).
+
+  PresignedUploadExpirySeconds:
+    Type: Number
+    Default: 300
+    MinValue: 60
+    MaxValue: 900
+    Description: Expiration window for S3 presigned PUT upload URLs (default 5 minutes).
+
+  PresignedDownloadExpirySeconds:
+    Type: Number
+    Default: 900
+    MinValue: 60
+    MaxValue: 3600
+    Description: Expiration window for S3 presigned GET download URLs (default 15 minutes).
+
+  SourceMediaRetentionDays:
+    Type: Number
+    Default: 90
+    MinValue: 1
+    Description: Lifecycle expiration in days for uploaded source objects.
+
+  ProcessedMediaRetentionDays:
+    Type: Number
+    Default: 365
+    MinValue: 1
+    Description: Lifecycle expiration in days for processed thumbnails.
+
+  LogRetentionDays:
+    Type: Number
+    Default: 30
+    AllowedValues:
+      - 7
+      - 14
+      - 30
+      - 60
+      - 90
+      - 180
+      - 365
+    Description: CloudWatch Logs retention period in days.
+
+  NotificationEmail:
+    Type: String
+    Default: ""
+    Description: Optional email endpoint subscribed to the SNS notifications topic.
+
+Conditions:
+  HasNotificationEmail: !Not [!Equals [!Ref NotificationEmail, ""]]
+
+Globals:
+  Function:
+    Runtime: python3.12
+    Architectures:
+      - x86_64
+    Timeout: 15
+    MemorySize: 256
+    Tracing: Active
+    Environment:
+      Variables:
+        ENVIRONMENT: !Ref Environment
+        JOBS_TABLE_NAME: !Ref JobsTable
+        SOURCE_BUCKET_NAME: !Sub "${AWS::StackName}-source-${AWS::AccountId}-${AWS::Region}"
+        PROCESSED_BUCKET_NAME: !Sub "${AWS::StackName}-processed-${AWS::AccountId}-${AWS::Region}"
+        NOTIFICATIONS_TOPIC_ARN: !Ref NotificationsTopic
+        ALLOWED_ORIGIN: !Ref AllowedOrigin
+        MAX_FILE_SIZE_BYTES: !Ref MaxFileSizeBytes
+        MAX_IMAGE_PIXELS: !Ref MaxImagePixels
+        PRESIGNED_UPLOAD_EXPIRY_SECONDS: !Ref PresignedUploadExpirySeconds
+        PRESIGNED_DOWNLOAD_EXPIRY_SECONDS: !Ref PresignedDownloadExpirySeconds
+        MAX_RECEIVE_COUNT: "3"
+        PROCESSING_LEASE_SECONDS: "120"
+        LOG_LEVEL: INFO
+    Tags:
+      Project: ServerlessVision
+      Environment: !Ref Environment
+      ManagedBy: AWS-SAM
+
+Resources:
+  # ---------------------------------------------------------------------------
+  # Authentication (Amazon Cognito)
+  # ---------------------------------------------------------------------------
+  UserPool:
+    Type: AWS::Cognito::UserPool
+    Properties:
+      UserPoolName: !Sub "${AWS::StackName}-users"
+      UsernameAttributes:
+        - email
+      AutoVerifiedAttributes:
+        - email
+      Policies:
+        PasswordPolicy:
+          MinimumLength: 12
+          RequireLowercase: true
+          RequireUppercase: true
+          RequireNumbers: true
+          RequireSymbols: true
+          TemporaryPasswordValidityDays: 7
+      AccountRecoverySetting:
+        RecoveryMechanisms:
+          - Name: verified_email
+            Priority: 1
+      UserPoolTags:
+        Project: ServerlessVision
+        Environment: !Ref Environment
+
+  UserPoolClient:
+    Type: AWS::Cognito::UserPoolClient
+    Properties:
+      ClientName: !Sub "${AWS::StackName}-app-client"
+      UserPoolId: !Ref UserPool
+      GenerateSecret: false
+      ExplicitAuthFlows:
+        - ALLOW_USER_SRP_AUTH
+        - ALLOW_USER_PASSWORD_AUTH
+        - ALLOW_REFRESH_TOKEN_AUTH
+      PreventUserExistenceErrors: ENABLED
+      AccessTokenValidity: 60
+      IdTokenValidity: 60
+      RefreshTokenValidity: 30
+      TokenValidityUnits:
+        AccessToken: minutes
+        IdToken: minutes
+        RefreshToken: days
+
+  # ---------------------------------------------------------------------------
+  # Messaging & Dead-Letter Queue (Amazon SQS)
+  # ---------------------------------------------------------------------------
+  ProcessingDLQ:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub "${AWS::StackName}-processing-dlq"
+      MessageRetentionPeriod: 1209600
+      SqsManagedSseEnabled: true
+      Tags:
+        - Key: Project
+          Value: ServerlessVision
+        - Key: Environment
+          Value: !Ref Environment
+
+  ProcessingQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub "${AWS::StackName}-processing-queue"
+      # 6x ProcessorFunction Timeout (60s) per AWS SQS/Lambda best practice
+      VisibilityTimeout: 360
+      MessageRetentionPeriod: 345600
+      ReceiveMessageWaitTimeSeconds: 20
+      SqsManagedSseEnabled: true
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt ProcessingDLQ.Arn
+        maxReceiveCount: 3
+      Tags:
+        - Key: Project
+          Value: ServerlessVision
+        - Key: Environment
+          Value: !Ref Environment
+
+  ProcessingQueuePolicy:
+    Type: AWS::SQS::QueuePolicy
+    Properties:
+      Queues:
+        - !Ref ProcessingQueue
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: AllowSourceBucketNotificationOnly
+            Effect: Allow
+            Principal:
+              Service: s3.amazonaws.com
+            Action: sqs:SendMessage
+            Resource: !GetAtt ProcessingQueue.Arn
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+              ArnLike:
+                aws:SourceArn: !Sub "arn:${AWS::Partition}:s3:::${AWS::StackName}-source-${AWS::AccountId}-${AWS::Region}"
+
+  # ---------------------------------------------------------------------------
+  # Storage (Amazon S3 — Separate Source & Processed Buckets Prevent Recursion)
+  # ---------------------------------------------------------------------------
+  SourceMediaBucket:
+    Type: AWS::S3::Bucket
+    DependsOn: ProcessingQueuePolicy
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketName: !Sub "${AWS::StackName}-source-${AWS::AccountId}-${AWS::Region}"
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+            BucketKeyEnabled: true
+      VersioningConfiguration:
+        Status: Enabled
+      CorsConfiguration:
+        CorsRules:
+          - AllowedHeaders:
+              - Content-Type
+            AllowedMethods:
+              - PUT
+            AllowedOrigins:
+              - !Ref AllowedOrigin
+            MaxAge: 300
+      LifecycleConfiguration:
+        Rules:
+          - Id: ExpireSourceMediaAndAbortMultiparts
+            Status: Enabled
+            ExpirationInDays: !Ref SourceMediaRetentionDays
+            NoncurrentVersionExpiration:
+              NoncurrentDays: 30
+            AbortIncompleteMultipartUpload:
+              DaysAfterInitiation: 1
+      NotificationConfiguration:
+        QueueConfigurations:
+          - Event: s3:ObjectCreated:*
+            Filter:
+              S3Key:
+                Rules:
+                  - Name: prefix
+                    Value: uploads/
+            Queue: !GetAtt ProcessingQueue.Arn
+      Tags:
+        - Key: Project
+          Value: ServerlessVision
+        - Key: Environment
+          Value: !Ref Environment
+
+  SourceMediaBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref SourceMediaBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: "*"
+            Action: "s3:*"
+            Resource:
+              - !GetAtt SourceMediaBucket.Arn
+              - !Sub "${SourceMediaBucket.Arn}/*"
+            Condition:
+              Bool:
+                aws:SecureTransport: "false"
+
+  ProcessedMediaBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketName: !Sub "${AWS::StackName}-processed-${AWS::AccountId}-${AWS::Region}"
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+            BucketKeyEnabled: true
+      LifecycleConfiguration:
+        Rules:
+          - Id: TransitionAndExpireProcessedMedia
+            Status: Enabled
+            Transitions:
+              - StorageClass: STANDARD_IA
+                TransitionInDays: 30
+            ExpirationInDays: !Ref ProcessedMediaRetentionDays
+            AbortIncompleteMultipartUpload:
+              DaysAfterInitiation: 1
+      Tags:
+        - Key: Project
+          Value: ServerlessVision
+        - Key: Environment
+          Value: !Ref Environment
+
+  ProcessedMediaBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref ProcessedMediaBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: "*"
+            Action: "s3:*"
+            Resource:
+              - !GetAtt ProcessedMediaBucket.Arn
+              - !Sub "${ProcessedMediaBucket.Arn}/*"
+            Condition:
+              Bool:
+                aws:SecureTransport: "false"
+
+  # ---------------------------------------------------------------------------
+  # Job Metadata & Status Store (Amazon DynamoDB)
+  # ---------------------------------------------------------------------------
+  JobsTable:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      TableName: !Sub "${AWS::StackName}-jobs"
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: job_id
+          AttributeType: S
+        - AttributeName: user_id
+          AttributeType: S
+        - AttributeName: created_at
+          AttributeType: S
+      KeySchema:
+        - AttributeName: job_id
+          KeyType: HASH
+      GlobalSecondaryIndexes:
+        - IndexName: UserJobsIndex
+          KeySchema:
+            - AttributeName: user_id
+              KeyType: HASH
+            - AttributeName: created_at
+              KeyType: RANGE
+          Projection:
+            ProjectionType: ALL
+      SSESpecification:
+        SSEEnabled: true
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      Tags:
+        - Key: Project
+          Value: ServerlessVision
+        - Key: Environment
+          Value: !Ref Environment
+
+  # ---------------------------------------------------------------------------
+  # Notifications (Amazon SNS)
+  # ---------------------------------------------------------------------------
+  NotificationsTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub "${AWS::StackName}-notifications"
+      KmsMasterKeyId: alias/aws/sns
+      Tags:
+        - Key: Project
+          Value: ServerlessVision
+        - Key: Environment
+          Value: !Ref Environment
+
+  NotificationsEmailSubscription:
+    Type: AWS::SNS::Subscription
+    Condition: HasNotificationEmail
+    Properties:
+      TopicArn: !Ref NotificationsTopic
+      Protocol: email
+      Endpoint: !Ref NotificationEmail
+
+  # ---------------------------------------------------------------------------
+  # API Gateway HTTP API (Cognito JWT Authorizer)
+  # ---------------------------------------------------------------------------
+  ApiAccessLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/apigateway/${AWS::StackName}-http-api"
+      RetentionInDays: !Ref LogRetentionDays
+
+  MediaHttpApi:
+    Type: AWS::Serverless::HttpApi
+    Properties:
+      StageName: !Ref Environment
+      AccessLogSettings:
+        DestinationArn: !GetAtt ApiAccessLogGroup.Arn
+        Format: '{"requestId":"$context.requestId","ip":"$context.identity.sourceIp","requestTime":"$context.requestTime","httpMethod":"$context.httpMethod","routeKey":"$context.routeKey","status":"$context.status","responseLength":"$context.responseLength","integrationError":"$context.integrationErrorMessage"}'
+      DefaultRouteSettings:
+        ThrottlingBurstLimit: 50
+        ThrottlingRateLimit: 25
+      CorsConfiguration:
+        AllowOrigins:
+          - !Ref AllowedOrigin
+        AllowMethods:
+          - GET
+          - POST
+          - OPTIONS
+        AllowHeaders:
+          - Authorization
+          - Content-Type
+          - X-Correlation-Id
+        MaxAge: 300
+      Auth:
+        DefaultAuthorizer: CognitoJwtAuthorizer
+        Authorizers:
+          CognitoJwtAuthorizer:
+            IdentitySource: "$request.header.Authorization"
+            JwtConfiguration:
+              issuer: !Sub "https://cognito-idp.${AWS::Region}.amazonaws.com/${UserPool}"
+              audience:
+                - !Ref UserPoolClient
+
+  # ---------------------------------------------------------------------------
+  # Compute (AWS Lambda Functions & Log Groups)
+  # ---------------------------------------------------------------------------
+  ApiFunctionLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${AWS::StackName}-api"
+      RetentionInDays: !Ref LogRetentionDays
+
+  ApiFunction:
+    Type: AWS::Serverless::Function
+    DependsOn: ApiFunctionLogGroup
+    Properties:
+      FunctionName: !Sub "${AWS::StackName}-api"
+      CodeUri: src/
+      Handler: handlers.api.lambda_handler
+      Description: Cognito-authenticated REST handler for upload URL issuance and job queries.
+      Policies:
+        - Version: "2012-10-17"
+          Statement:
+            - Sid: JobsTableScopedAccess
+              Effect: Allow
+              Action:
+                - dynamodb:PutItem
+                - dynamodb:GetItem
+                - dynamodb:Query
+              Resource:
+                - !GetAtt JobsTable.Arn
+                - !Sub "${JobsTable.Arn}/index/UserJobsIndex"
+            - Sid: SourceBucketPresignPutOnly
+              Effect: Allow
+              Action:
+                - s3:PutObject
+              Resource: !Sub "${SourceMediaBucket.Arn}/uploads/*"
+            - Sid: ProcessedBucketPresignGetOnly
+              Effect: Allow
+              Action:
+                - s3:GetObject
+              Resource: !Sub "${ProcessedMediaBucket.Arn}/processed/*"
+      Events:
+        CreateUpload:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref MediaHttpApi
+            Path: /uploads
+            Method: POST
+        ListJobs:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref MediaHttpApi
+            Path: /jobs
+            Method: GET
+        GetJob:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref MediaHttpApi
+            Path: /jobs/{job_id}
+            Method: GET
+
+  ProcessorFunctionLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${AWS::StackName}-processor"
+      RetentionInDays: !Ref LogRetentionDays
+
+  ProcessorFunction:
+    Type: AWS::Serverless::Function
+    DependsOn: ProcessorFunctionLogGroup
+    Properties:
+      FunctionName: !Sub "${AWS::StackName}-processor"
+      CodeUri: src/
+      Handler: handlers.processor.lambda_handler
+      Description: Asynchronous SQS media processor generating Pillow thumbnails and metadata.
+      Timeout: 60
+      MemorySize: 1024
+      Policies:
+        - Version: "2012-10-17"
+          Statement:
+            - Sid: SourceBucketScopedRead
+              Effect: Allow
+              Action:
+                - s3:GetObject
+              Resource: !Sub "${SourceMediaBucket.Arn}/uploads/*"
+            - Sid: SourceBucketPrefixList
+              Effect: Allow
+              Action:
+                - s3:ListBucket
+              Resource: !GetAtt SourceMediaBucket.Arn
+              Condition:
+                StringLike:
+                  s3:prefix:
+                    - "uploads/*"
+            - Sid: ProcessedBucketScopedWrite
+              Effect: Allow
+              Action:
+                - s3:PutObject
+              Resource: !Sub "${ProcessedMediaBucket.Arn}/processed/*"
+            - Sid: JobsTableScopedReadUpdate
+              Effect: Allow
+              Action:
+                - dynamodb:GetItem
+                - dynamodb:UpdateItem
+              Resource: !GetAtt JobsTable.Arn
+            - Sid: ProcessingQueueConsume
+              Effect: Allow
+              Action:
+                - sqs:ReceiveMessage
+                - sqs:DeleteMessage
+                - sqs:GetQueueAttributes
+                - sqs:ChangeMessageVisibility
+              Resource: !GetAtt ProcessingQueue.Arn
+            - Sid: NotificationsTopicPublishOnly
+              Effect: Allow
+              Action:
+                - sns:Publish
+              Resource: !Ref NotificationsTopic
+      Events:
+        MediaUploadQueueEvent:
+          Type: SQS
+          Properties:
+            Queue: !GetAtt ProcessingQueue.Arn
+            BatchSize: 5
+            MaximumBatchingWindowInSeconds: 5
+            FunctionResponseTypes:
+              - ReportBatchItemFailures
+            ScalingConfig:
+              MaximumConcurrency: 10
+
+  # ---------------------------------------------------------------------------
+  # Observability & Alerting (CloudWatch Metric Filters & Alarms)
+  # ---------------------------------------------------------------------------
+  ProcessingFailureMetricFilter:
+    Type: AWS::Logs::MetricFilter
+    Properties:
+      LogGroupName: !Ref ProcessorFunctionLogGroup
+      FilterPattern: '{ $.status = "FAILED" }'
+      MetricTransformations:
+        - MetricName: JobPermanentOrExhaustedFailures
+          MetricNamespace: !Sub "ServerlessVision/${Environment}"
+          MetricValue: "1"
+          DefaultValue: 0
+
+  ApiFunctionErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${AWS::StackName}-api-errors"
+      AlarmDescription: Triggers when ApiFunction emits one or more Lambda invocation errors.
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref ApiFunction
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - !Ref NotificationsTopic
+
+  ApiFunctionThrottlesAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${AWS::StackName}-api-throttles"
+      AlarmDescription: Triggers when ApiFunction experiences Lambda throttling.
+      Namespace: AWS/Lambda
+      MetricName: Throttles
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref ApiFunction
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - !Ref NotificationsTopic
+
+  ProcessorFunctionErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${AWS::StackName}-processor-errors"
+      AlarmDescription: Triggers when ProcessorFunction fails an SQS batch invocation.
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref ProcessorFunction
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - !Ref NotificationsTopic
+
+  ProcessorFunctionThrottlesAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${AWS::StackName}-processor-throttles"
+      AlarmDescription: Triggers when ProcessorFunction experiences Lambda throttling.
+      Namespace: AWS/Lambda
+      MetricName: Throttles
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref ProcessorFunction
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - !Ref NotificationsTopic
+
+  ProcessingQueueDepthAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${AWS::StackName}-queue-depth"
+      AlarmDescription: Triggers when ProcessingQueue backlog stays elevated (>= 50 messages for 10 minutes).
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions:
+        - Name: QueueName
+          Value: !GetAtt ProcessingQueue.QueueName
+      Statistic: Maximum
+      Period: 300
+      EvaluationPeriods: 2
+      Threshold: 50
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - !Ref NotificationsTopic
+
+  ProcessingDLQMessagesAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${AWS::StackName}-dlq-messages"
+      AlarmDescription: Immediate alert whenever any failed processing message enters the SQS Dead-Letter Queue.
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions:
+        - Name: QueueName
+          Value: !GetAtt ProcessingDLQ.QueueName
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - !Ref NotificationsTopic
+
+  ProcessingFailureLogAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${AWS::StackName}-job-failures"
+      AlarmDescription: Triggers when structured processor logs record failed media-processing jobs.
+      Namespace: !Sub "ServerlessVision/${Environment}"
+      MetricName: JobPermanentOrExhaustedFailures
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - !Ref NotificationsTopic
+
+Outputs:
+  ApiEndpoint:
+    Description: Base HTTPS URL for the Cognito-authenticated HTTP API.
+    Value: !Sub "https://${MediaHttpApi}.execute-api.${AWS::Region}.amazonaws.com/${Environment}"
+
+  UserPoolId:
+    Description: Cognito User Pool ID.
+    Value: !Ref UserPool
+
+  UserPoolClientId:
+    Description: Cognito App Client ID (public client without secret).
+    Value: !Ref UserPoolClient
+
+  SourceBucketName:
+    Description: Private S3 bucket receiving presigned client uploads.
+    Value: !Ref SourceMediaBucket
+
+  ProcessedBucketName:
+    Description: Private S3 bucket storing resized thumbnails.
+    Value: !Ref ProcessedMediaBucket
+
+  ProcessingQueueUrl:
+    Description: Primary SQS queue URL for media-processing events.
+    Value: !Ref ProcessingQueue
+
+  ProcessingDLQUrl:
+    Description: Dead-letter SQS queue URL for exhausted processing messages.
+    Value: !Ref ProcessingDLQ
+
+  JobsTableName:
+    Description: DynamoDB table tracking media job metadata and status.
+    Value: !Ref JobsTable
+
+  NotificationsTopicArn:
+    Description: SNS topic ARN for job completion, failure, and CloudWatch alarm alerts.
+    Value: !Ref NotificationsTopic

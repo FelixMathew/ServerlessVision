@@ -1,0 +1,54 @@
+[project]
+name = "serverlessvision"
+version = "1.0.0"
+description = "Event-driven serverless media processing pipeline on AWS using SAM, Lambda, S3, SQS, DynamoDB, API Gateway, Cognito, and SNS."
+readme = "README.md"
+requires-python = ">=3.11"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+addopts = "-ra --strict-markers"
+markers = [
+    "unit: Fast unit tests using mocked AWS services (moto)",
+    "integration: Live AWS integration tests (requires RUN_AWS_INTEGRATION_TESTS=true)",
+]
+
+[tool.coverage.run]
+source = ["src"]
+omit = ["tests/*", "src/**/__init__.py"]
+
+[tool.coverage.report]
+show_missing = true
+skip_covered = false
+fail_under = 85
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = [
+    "E",   # pycodestyle errors
+    "W",   # pycodestyle warnings
+    "F",   # pyflakes
+    "I",   # isort
+    "B",   # flake8-bugbear
+    "S",   # flake8-bandit security rules
+    "UP",  # pyupgrade
+    "SIM", # flake8-simplify
+]
+ignore = [
+    "S101", # assert is fine; per-file ignore also handles tests
+]
+
+[tool.ruff.lint.isort]
+known-first-party = ["common", "services", "handlers", "tests"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**/*.py" = ["S101", "S105", "S106", "S108"]
+
+[tool.bandit]
+targets = ["src"]
+exclude_dirs = ["tests", ".venv", ".aws-sam"]

@@ -1,0 +1,45 @@
+version = 0.1
+
+[default.global.parameters]
+stack_name = "serverlessvision-dev"
+region = "us-east-1"
+capabilities = "CAPABILITY_IAM"
+resolve_s3 = true
+
+[default.build.parameters]
+cached = true
+parallel = true
+use_container = true
+
+[default.validate.parameters]
+lint = true
+
+[default.deploy.parameters]
+confirm_changeset = true
+fail_on_empty_changeset = false
+on_failure = "ROLLBACK"
+parameter_overrides = [
+  "Environment=dev",
+  "AllowedOrigin=https://app.serverlessvision.example.com",
+  "LogRetentionDays=30",
+]
+
+[staging.deploy.parameters]
+stack_name = "serverlessvision-staging"
+confirm_changeset = true
+fail_on_empty_changeset = false
+parameter_overrides = [
+  "Environment=staging",
+  "AllowedOrigin=https://staging.serverlessvision.example.com",
+  "LogRetentionDays=30",
+]
+
+[prod.deploy.parameters]
+stack_name = "serverlessvision-prod"
+confirm_changeset = true
+fail_on_empty_changeset = false
+parameter_overrides = [
+  "Environment=prod",
+  "AllowedOrigin=https://app.serverlessvision.example.com",
+  "LogRetentionDays=90",
+]

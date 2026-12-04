@@ -1,0 +1,3 @@
+# Runtime dependencies packaged into Lambda functions by AWS SAM
+# boto3 and botocore are provided by the AWS Lambda Python 3.12 runtime.
+Pillow==11.1.0

@@ -1,0 +1,102 @@
+name: CI - Lint, Test, Security & SAM Build
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint-and-test:
+    name: Lint and Unit Tests (Python 3.12)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: |
+            requirements-dev.txt
+            src/requirements.txt
+
+      - name: Install development and test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements-dev.txt
+
+      - name: Run Ruff linter
+        run: ruff check src tests
+
+      - name: Run pytest unit suite with coverage
+        run: pytest -m unit --cov=src --cov-report=term-missing --cov-fail-under=85
+
+  security-scan:
+    name: Static Security & Dependency Vulnerability Scan
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: |
+            requirements-dev.txt
+            src/requirements.txt
+
+      - name: Install security scanners and runtime dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install bandit pip-audit -r src/requirements.txt
+
+      - name: Run Bandit SAST scan on src/
+        run: bandit -r src -c pyproject.toml
+
+      - name: Audit Lambda runtime dependencies for CVEs
+        run: pip-audit -r src/requirements.txt
+
+  sam-validate-and-build:
+    name: SAM Template Validation & Build Verification
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install cfn-lint
+        run: |
+          python -m pip install --upgrade pip
+          pip install cfn-lint
+
+      - name: Run cfn-lint on template.yaml
+        run: cfn-lint template.yaml
+
+      - name: Set up AWS SAM CLI
+        uses: aws-sam/setup-sam@v2
+        with:
+          use-installer: true
+
+      - name: Validate SAM template
+        run: sam validate --template-file template.yaml --lint
+
+      - name: Build SAM application
+        run: sam build --template-file template.yaml
